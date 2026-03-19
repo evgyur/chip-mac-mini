@@ -110,13 +110,23 @@ Keep the proxy bound only to the Tailscale IP and restrict `Allow` to the intend
 
 ## 4. Create a Claude Launcher on macOS
 
-Use a script that starts the app binary directly:
+Do not launch the app by killing it and starting the binary directly. On macOS that can break desktop session state, IndexedDB locks, or saved login state.
+
+Use a launcher that:
+
+- exports proxy variables
+- writes them into the GUI session with `launchctl setenv`
+- opens `Claude.app` through LaunchServices with `open -a`
+
+Reference pattern:
 
 ```bash
 #!/bin/zsh
 set -euo pipefail
 PROXY_URL="http://<proxy-host-ts-ip>:3128"
-APP="/Applications/Claude.app/Contents/MacOS/Claude"
+APP_BUNDLE="/Applications/Claude.app"
+APP_NAME="Claude"
+
 export HTTP_PROXY="$PROXY_URL"
 export HTTPS_PROXY="$PROXY_URL"
 export ALL_PROXY="$PROXY_URL"
@@ -126,18 +136,36 @@ export https_proxy="$HTTPS_PROXY"
 export all_proxy="$ALL_PROXY"
 export no_proxy="$NO_PROXY"
 export NODE_USE_ENV_PROXY=1
-pkill -f "$APP" >/dev/null 2>&1 || true
-sleep 2
-nohup "$APP" \
+
+for kv in \
+  "HTTP_PROXY=$HTTP_PROXY" \
+  "HTTPS_PROXY=$HTTPS_PROXY" \
+  "ALL_PROXY=$ALL_PROXY" \
+  "NO_PROXY=$NO_PROXY" \
+  "http_proxy=$http_proxy" \
+  "https_proxy=$https_proxy" \
+  "all_proxy=$all_proxy" \
+  "no_proxy=$no_proxy" \
+  "NODE_USE_ENV_PROXY=$NODE_USE_ENV_PROXY"
+do
+  launchctl setenv "${kv%%=*}" "${kv#*=}"
+done
+
+if pgrep -x "$APP_NAME" >/dev/null 2>&1; then
+  osascript -e 'tell application "Claude" to activate' >/dev/null 2>&1 || true
+  exit 0
+fi
+
+open -a "$APP_BUNDLE" --args \
   --proxy-server="$PROXY_URL" \
-  --proxy-bypass-list="localhost;127.0.0.1" \
-  >/tmp/claude-via-tailscale-proxy.log 2>&1 &
+  --proxy-bypass-list="localhost;127.0.0.1"
 ```
 
 Why both layers matter:
 
 - `--proxy-server=...` covers Electron / Chromium traffic
 - proxy env plus `NODE_USE_ENV_PROXY=1` cover embedded Claude Code / Node traffic
+- `open -a` keeps startup in the normal macOS GUI path instead of bypassing LaunchServices
 
 ## 5. Autostart with launchd
 
@@ -145,9 +173,8 @@ Use a user `LaunchAgent` with:
 
 - `RunAtLoad = true`
 - `LimitLoadToSessionType = Aqua`
-- `ProgramArguments` pointing at `/Applications/Claude.app/Contents/MacOS/Claude`
-- proxy args
-- proxy environment variables
+- `ProgramArguments` pointing at the launcher script, not the app binary
+- a dedicated stdout/stderr log path
 
 Load it with:
 
@@ -172,7 +199,9 @@ On macOS:
 
 ```bash
 launchctl print gui/$(id -u)/<label> | sed -n '1,120p'
+launchctl getenv HTTP_PROXY
 pgrep -f '/Applications/Claude.app/Contents/MacOS/Claude' | xargs -I{} ps eww -p {}
+tail -n 80 ~/Library/Logs/Claude/main.log
 ```
 
 Expected indicators:
@@ -180,6 +209,8 @@ Expected indicators:
 - process args contain `--proxy-server=...`
 - process env contains `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`
 - `NODE_USE_ENV_PROXY=1` is present
+- `main.log` shows Claude opening a normal authenticated page like `https://claude.ai/new`, not bouncing back to `https://claude.ai/login`
+- `main.log` shows Code-side proxy resolution, for example `Resolved system proxy for Code sessions`
 
 On the proxy host:
 
@@ -194,4 +225,22 @@ Expected indicators:
 
 ## Common Failure Mode
 
-If `Claude.app` is launched from the original Dock/Finder icon instead of the dedicated launcher or LaunchAgent, it can bypass the intended proxy env. In that case, restart it through the managed launcher path.
+Known bad pattern:
+
+- `pkill` the app
+- start `/Applications/Claude.app/Contents/MacOS/Claude` directly with `nohup`
+- rely only on shell-local proxy env
+
+This can leave Claude in a broken desktop state where:
+
+- saved login appears to vanish
+- the app falls back to `https://claude.ai/login`
+- IndexedDB or LevelDB lock errors appear
+- Claude Code fails to inherit the intended proxy path
+
+If that happens:
+
+- stop launching the binary directly
+- move proxy env into the GUI session with `launchctl setenv`
+- launch the app with `open -a ... --args ...`
+- keep Dock/Desktop shortcuts pointed at the managed launcher, not the stock app icon
